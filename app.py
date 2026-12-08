@@ -2,7 +2,7 @@ import asyncio, sys, re, subprocess, os
 from urllib.parse import urlencode, urljoin, urlsplit
 import pandas as pd
 import streamlit as st
-from playwright.async_api import async_playwright
+from playwright.async_api import async_playwright, Error as PlaywrightError
 
 from rules import extract, classify, score
 BASE='https://shopee.com.br'
@@ -19,20 +19,44 @@ async def collect(keyword, limit, minimum, maximum, sales, rating, progress):
         browser=await p.chromium.launch(headless=True)
         try:
             page=await browser.new_page(locale='pt-BR')
+            def check_url():
+                if re.search(r'/(login|verify|captcha)(?:/|$)', urlsplit(page.url).path, re.I):
+                    raise RuntimeError('A Shopee exige login ou verificação. Pesquisa interrompida.')
+
+            async def snapshot(script):
+                for attempt in range(4):
+                    check_url()
+                    try:
+                        await page.wait_for_load_state('domcontentloaded', timeout=12000)
+                        data=await page.evaluate(script)
+                        check_url()
+                        return data
+                    except PlaywrightError as exc:
+                        if not any(x in str(exc).lower() for x in ('execution context was destroyed','cannot find context','navigation','timeout')):
+                            raise
+                        if attempt == 3:
+                            raise RuntimeError('A página continua redirecionando ou não terminou de carregar. Tente novamente mais tarde.') from exc
+                        await asyncio.sleep(1.5 * (attempt+1))
+
             async def visit(url):
-                response=await page.goto(url,wait_until='domcontentloaded',timeout=30000)
-                await page.wait_for_timeout(2500)
-                body=await page.locator('body').inner_text(timeout=10000)
-                if (response and response.status in (401,403,429)) or re.search(r'captcha|verifique que você é humano|access denied|acesso negado',body,re.I):
+                try:
+                    response=await page.goto(url,wait_until='domcontentloaded',timeout=30000)
+                except PlaywrightError as exc:
+                    if 'net::ERR_ABORTED' not in str(exc): raise
+                    response=None
+                if response and response.status in (401,403,429):
+                    raise RuntimeError(f'Acesso público bloqueado (HTTP {response.status}). Pesquisa interrompida.')
+                await asyncio.sleep(2.5)
+                body=await snapshot("() => document.body?.innerText || ''")
+                if re.search(r'captcha|verifique que você é humano|access denied|acesso negado',body,re.I):
                     raise RuntimeError('Acesso bloqueado ou verificação exigida. Pesquisa interrompida.')
-                if '/login' in urlsplit(page.url).path: raise RuntimeError('A Shopee exige login.')
                 return body
             urls=[]
             for page_index in range(5):
                 await visit(BASE+'/search?'+urlencode({'keyword':keyword,'page':page_index}))
                 before=len(urls)
                 for _ in range(5):
-                    for href in await page.locator('a[href]').evaluate_all('(els)=>els.map(e=>e.href)'):
+                    for href in await snapshot("() => Array.from(document.querySelectorAll('a[href]'), e => e.href)"):
                         u=product_url(href)
                         if u and u not in urls: urls.append(u)
                     if len(urls)>=limit: break
@@ -44,7 +68,7 @@ async def collect(keyword, limit, minimum, maximum, sales, rating, progress):
                 progress(i+1,min(limit,len(urls)))
                 try:
                     body=await visit(url)
-                    title=await page.title()
+                    title=await snapshot("() => document.title")
                     commission,sold,stars=extract(body)
                     evidence=[line.strip()[:300] for line in body.splitlines() if re.search(r'comiss[aã]o|visualizaç|visualizac|shopee v[ií]deo|vendidos|avaliação',line,re.I)][:20]
                     rows.append({'Produto':title,'Link':url,'Comissão pública (%)':commission,'Vendas indicativas':sold,'Avaliação':stars,'Views de vídeo afiliado':None,'Status':classify(commission,None,None,stars,minimum,maximum,sales,rating),'Pontuação':None,'Indícios públicos':' | '.join(evidence)})
@@ -57,7 +81,7 @@ async def collect(keyword, limit, minimum, maximum, sales, rating, progress):
         finally: await browser.close()
 
 st.set_page_config(page_title='Shopee Radar PRO',page_icon='🔎',layout='wide')
-st.title('🔎 Shopee Radar PRO 2.0')
+st.title('🔎 Shopee Radar PRO 2.1')
 st.caption('Garimpo experimental de anúncios públicos • sem login')
 st.warning('A comissão pode não estar pública. A identificação e contagem de views de vídeos de afiliados ainda não estão implementadas: nenhum resultado será confirmado apenas por indícios.')
 with st.form('search'):
